@@ -176,10 +176,11 @@ public:
             for (int k = 0; k < 8; ++k)
                 l.add (std::make_unique<juce::AudioParameterFloat> (juce::ParameterID { paramId (f, k), 1 },
                        fxNames[f] + " " + knobNames[k], 0.0f, 100.0f, defaults[k]));
+        l.add (std::make_unique<juce::AudioParameterFloat> (juce::ParameterID { "gain", 1 }, "Output dB", -24.0f, 12.0f, 0.0f));
         return l;
     }
 
-    void load (const juce::File& f, bool match = true)
+    void load (const juce::File& f)
     {
         juce::AudioFormatManager fm; fm.registerBasicFormats();
         std::unique_ptr<juce::AudioFormatReader> rd (fm.createReaderFor (f));
@@ -195,48 +196,21 @@ public:
             juce::LagrangeInterpolator interp;
             interp.process (ratio, raw.getReadPointer (c), res.getWritePointer (c), res.getNumSamples(), in + 8, 0);
         }
-        // "read" the vocal: loudness and brightness
-        double all = 0, high = 0; int count = 0; float prev = 0;
-        for (int i = 0; i < res.getNumSamples(); ++i)
-        {
-            float x = res.getSample (0, i), diff = x - prev; prev = x;
-            if (std::abs (x) > 0.01f) { all += x * x; high += diff * diff; ++count; }
-        }
-        float db = juce::Decibels::gainToDecibels ((float) std::sqrt (all / juce::jmax (1, count)));
-        float gain = match && count > 0 ? juce::jlimit (-12.0f, 12.0f, -18.0f - db) : 0.0f;
-        res.applyGain (juce::Decibels::decibelsToGain (gain));
-        info = "Level matched " + String (gain, 1) + " dB";
-        timelineStart = -1;
         { const juce::SpinLock::ScopedLockType sl (lock); playing = false; rendered.setSize (0, 0); }
-        vocal = std::move (res); file = f; regions.clear(); render();
+        vocal = std::move (res); file = f; info = f.getFileName(); pos = 0;
+        regions.clear(); cuts.clear(); muted.clear(); history.clear(); render();
     }
 
-    Buf capture;
-    std::atomic<bool> capturing { false }, captureDone { false };
-    std::atomic<juce::int64> timelineStart { -1 }, captureStart { -1 };
-    int captureLen = 0;
-
-    void startCapture()
+    std::vector<int> cuts;
+    std::vector<std::pair<int, int>> muted;
+    struct Snap { std::vector<Region> r; std::vector<int> c; std::vector<std::pair<int, int>> m; };
+    std::vector<Snap> history;
+    void push() { history.push_back ({ regions, cuts, muted }); }
+    void undo()
     {
-        const juce::SpinLock::ScopedLockType sl (lock);
-        capture.setSize (2, (int) (sr * 480)); capture.clear(); // up to 8 minutes
-        captureLen = 0; captureStart = -1; playing = false; captureDone = false; capturing = true;
-        info = "Armed: press Play in your DAW, press Stop when done";
-    }
-
-    void finishCapture()
-    {
-        { const juce::SpinLock::ScopedLockType sl (lock); capturing = false; captureDone = false; }
-        if (captureLen < 64) { info = "Nothing captured"; return; }
-        auto dir = juce::File::getSpecialLocation (juce::File::userApplicationDataDirectory).getChildFile ("QVoxFX");
-        dir.createDirectory();
-        auto f = dir.getChildFile ("capture_" + juce::Uuid().toString() + ".wav");
-        Buf take (capture.getArrayOfWritePointers(), 2, captureLen);
-        if (! writeWav (f, take, 32)) { info = "Could not save capture"; return; }
-        load (f, false);
-        timelineStart = captureStart.load();
-        capture.setSize (0, 0);
-        info = "Captured. Paint, then play in your DAW";
+        if (history.empty()) return;
+        regions = history.back().r; cuts = history.back().c; muted = history.back().m;
+        history.pop_back(); dirty = true;
     }
 
     void render()
@@ -245,6 +219,8 @@ public:
         int n = vocal.getNumSamples();
         if (n == 0) return;
         Buf base; base.makeCopyOf (vocal);
+        for (auto& m : muted)
+            if (m.second > m.first) base.clear (m.first, juce::jmin (n, m.second) - m.first);
         Buf out (2, n + (int) (5 * sr)); out.clear();
         for (int c = 0; c < 2; ++c) out.copyFrom (c, 0, base, c, 0, n);
         for (auto r : regions)
@@ -270,78 +246,57 @@ public:
         stream.release();
         return w->writeFromAudioSampleBuffer (b, 0, b.getNumSamples());
     }
-    bool exportWav (const juce::File& f) { return writeWav (f, rendered, 24); }
+    bool exportWav (const juce::File& f)
+    {
+        Buf out; out.makeCopyOf (rendered);
+        out.applyGain (outputGain());
+        return writeWav (f, out, 24);
+    }
+    float outputGain() { return juce::Decibels::decibelsToGain (state.getRawParameterValue ("gain")->load()); }
 
+    void restore (const juce::File& f, double oldRate)
+    {
+        auto r = regions; auto c = cuts; auto m = muted;
+        load (f);
+        double k = sr / oldRate; int n = vocal.getNumSamples();
+        auto at = [k, n] (int x) { return juce::jlimit (0, n, (int) (x * k)); };
+        for (auto x : r) regions.push_back ({ at (x.start), at (x.end), x.fx });
+        for (int x : c) cuts.push_back (at (x));
+        for (auto x : m) muted.push_back ({ at (x.first), at (x.second) });
+        render();
+    }
     void prepareToPlay (double rate, int) override
     {
         if (rate == sr) return;
-        double scale = rate / sr; sr = rate;
-        if (file.existsAsFile())
-        {
-            auto keep = regions; auto t = timelineStart.load(); load (file, t < 0);
-            if (t >= 0) timelineStart = (juce::int64) (t * scale);
-            for (auto r : keep) regions.push_back ({ (int) (r.start * scale), juce::jmin (vocal.getNumSamples(), (int) (r.end * scale)), r.fx });
-            render();
-        }
+        double old = sr; sr = rate;
+        if (file.existsAsFile()) restore (file, old);
     }
     void releaseResources() override {}
     void processBlock (Buf& b, juce::MidiBuffer&) override
     {
-        juce::int64 host = -1;
-        if (auto* head = getPlayHead())
-            if (auto info_ = head->getPosition())
-                if (info_->getIsPlaying())
-                    if (auto t = info_->getTimeInSamples()) host = *t;
+        if (! playing) return; // pass input through
         const juce::SpinLock::ScopedTryLockType sl (lock);
         if (! sl.isLocked()) return;
-        int num = b.getNumSamples(), chans = juce::jmin (2, b.getNumChannels());
-        if (capturing)
-        {
-            if (host < 0) { if (captureLen > 0) captureDone = true; return; }
-            if (captureDone) return;
-            if (captureStart < 0) captureStart = host;
-            auto off = host - captureStart.load();
-            if (off < 0 || off >= capture.getNumSamples()) return;
-            int n = juce::jmin (num, capture.getNumSamples() - (int) off);
-            for (int c = 0; c < 2; ++c) capture.copyFrom (c, (int) off, b, juce::jmin (c, chans - 1), 0, n);
-            captureLen = juce::jmax (captureLen, (int) off + n);
-            return;
-        }
-        if (timelineStart >= 0) // locked to the DAW timeline
-        {
-            if (host < 0) return;
-            auto p = host - timelineStart.load();
-            pos = (int) juce::jlimit ((juce::int64) 0, (juce::int64) vocal.getNumSamples(), p);
-            for (int i = 0; i < num; ++i)
-            {
-                auto j = p + i;
-                if (j < 0 || j >= rendered.getNumSamples()) continue;
-                for (int c = 0; c < chans; ++c)
-                {
-                    float x = rendered.getSample (c, (int) j);
-                    if (j < vocal.getNumSamples()) b.setSample (c, i, x);
-                    else b.addSample (c, i, x); // effect tails over the live track
-                }
-            }
-            return;
-        }
-        if (! playing) return; // pass input through
         b.clear();
-        int p = pos, n = juce::jmin (num, rendered.getNumSamples() - p);
-        if (n <= 0) { playing = false; return; }
-        for (int c = 0; c < chans; ++c) b.copyFrom (c, 0, rendered, c, p, n);
+        int p = pos, n = juce::jmin (b.getNumSamples(), rendered.getNumSamples() - p);
+        if (n <= 0) { playing = false; pos = 0; return; }
+        for (int c = 0; c < juce::jmin (2, b.getNumChannels()); ++c) b.copyFrom (c, 0, rendered, c, p, n);
+        b.applyGain (outputGain());
         pos = p + n;
     }
 
     void getStateInformation (juce::MemoryBlock& dest) override
     {
-        String s;
-        for (auto r : regions) s << r.start << " " << r.end << " " << r.fx << ";";
+        String r, c, m;
+        for (auto x : regions) r << x.start << " " << x.end << " " << x.fx << ";";
+        for (int x : cuts) c << x << ";";
+        for (auto x : muted) m << x.first << " " << x.second << ";";
         auto tree = state.copyState();
         tree.setProperty ("file", file.getFullPathName(), nullptr);
-        tree.setProperty ("regions", s, nullptr);
+        tree.setProperty ("regions", r, nullptr);
+        tree.setProperty ("cuts", c, nullptr);
+        tree.setProperty ("muted", m, nullptr);
         tree.setProperty ("rate", sr, nullptr);
-        tree.setProperty ("timeline", timelineStart.load(), nullptr);
         if (auto xml = tree.createXml()) copyXmlToBinary (*xml, dest);
     }
     void setStateInformation (const void* data, int size) override
@@ -351,18 +306,20 @@ public:
         state.replaceState (juce::ValueTree::fromXml (*xml));
         juce::File f (state.state["file"].toString());
         if (! f.existsAsFile()) return;
-        juce::int64 t0 = state.state.getProperty ("timeline", -1);
-        double scale = sr / (double) state.state.getProperty ("rate", sr);
-        auto saved = state.state["regions"].toString();
-        load (f, t0 < 0);
-        if (t0 >= 0) timelineStart = (juce::int64) (t0 * scale);
-        for (auto& item : juce::StringArray::fromTokens (saved, ";", ""))
+        auto items = [this] (const char* key) { return juce::StringArray::fromTokens (state.state[key].toString(), ";", ""); };
+        regions.clear(); cuts.clear(); muted.clear();
+        for (auto& i : items ("regions"))
         {
-            auto t = juce::StringArray::fromTokens (item, " ", "");
-            if (t.size() == 3)
-                regions.push_back ({ (int) (t[0].getIntValue() * scale), juce::jmin (vocal.getNumSamples(), (int) (t[1].getIntValue() * scale)), juce::jlimit (0, 6, t[2].getIntValue()) });
+            auto t = juce::StringArray::fromTokens (i, " ", "");
+            if (t.size() == 3) regions.push_back ({ t[0].getIntValue(), t[1].getIntValue(), juce::jlimit (0, 6, t[2].getIntValue()) });
         }
-        render();
+        for (auto& i : items ("cuts")) if (i.isNotEmpty()) cuts.push_back (i.getIntValue());
+        for (auto& i : items ("muted"))
+        {
+            auto t = juce::StringArray::fromTokens (i, " ", "");
+            if (t.size() == 2) muted.push_back ({ t[0].getIntValue(), t[1].getIntValue() });
+        }
+        restore (f, state.state.getProperty ("rate", sr));
     }
 
     juce::AudioProcessorEditor* createEditor() override;
@@ -378,37 +335,194 @@ public:
     void changeProgramName (int, const String&) override {}
 };
 
-static juce::Colour fxColour (int f) { return juce::Colour::fromHSV (f / 7.0f, 0.65f, 0.95f, 1.0f); }
+static juce::Colour fxColour (int f) { return juce::Colour::fromHSV (f / 7.0f, 0.6f, 0.95f, 1.0f); }
+static const juce::Colour accent (0xff33d6c8), panel (0xff1b1f2a), ink (0xffe8ecf4);
 
-class Editor : public juce::AudioProcessorEditor, private juce::Timer
+struct Look : juce::LookAndFeel_V4
+{
+    Look()
+    {
+        setColour (juce::Slider::textBoxTextColourId, ink);
+        setColour (juce::Slider::textBoxOutlineColourId, juce::Colours::transparentBlack);
+        setColour (juce::Label::textColourId, ink.withAlpha (0.7f));
+        setColour (juce::TextButton::textColourOffId, ink);
+        setColour (juce::TextButton::textColourOnId, juce::Colours::black);
+    }
+    void drawRotarySlider (juce::Graphics& g, int x, int y, int w, int h, float t, float a0, float a1, juce::Slider&) override
+    {
+        auto c = juce::Rectangle<int> (x, y, w, h).toFloat().getCentre();
+        float r = juce::jmin (w, h) * 0.5f - 3, a = a0 + t * (a1 - a0);
+        for (int i = 0; i <= 10; ++i) // scale ticks
+        {
+            float ta = a0 + i * (a1 - a0) / 10;
+            g.setColour (i <= t * 10 ? accent : ink.withAlpha (0.25f));
+            g.drawLine ({ c.getPointOnCircumference (r - 3, ta), c.getPointOnCircumference (r + 2, ta) }, 2.0f);
+        }
+        float body = r - 7;
+        auto cap = juce::Rectangle<float> (body * 2, body * 2).withCentre (c);
+        g.setColour (juce::Colours::black.withAlpha (0.5f)); g.fillEllipse (cap.translated (0, 4));
+        g.setGradientFill ({ juce::Colour (0xff596072), c.x, cap.getY(), juce::Colour (0xff181b23), c.x, cap.getBottom(), false });
+        g.fillEllipse (cap);
+        for (int i = 0; i < 28; ++i) // grip ridges
+        {
+            float ga = a + i * juce::MathConstants<float>::twoPi / 28;
+            g.setColour (juce::Colours::black.withAlpha (0.45f));
+            g.drawLine ({ c.getPointOnCircumference (body * 0.82f, ga), c.getPointOnCircumference (body, ga) }, 1.5f);
+        }
+        auto top = cap.reduced (body * 0.24f);
+        g.setGradientFill ({ juce::Colour (0xff2b303d), top.getX(), top.getY(), juce::Colour (0xff6a7286), top.getRight(), top.getBottom(), false });
+        g.fillEllipse (top);
+        g.setColour (juce::Colours::white);
+        g.drawLine ({ c.getPointOnCircumference (body * 0.25f, a), c.getPointOnCircumference (body * 0.72f, a) }, 3.0f);
+    }
+    void drawButtonBackground (juce::Graphics& g, juce::Button& b, const juce::Colour&, bool over, bool down) override
+    {
+        auto r = b.getLocalBounds().toFloat().reduced (1);
+        auto col = b.getToggleState() ? b.findColour (juce::TextButton::buttonOnColourId) : juce::Colour (0xff2a3040);
+        col = col.brighter (down ? 0.3f : over ? 0.12f : 0.0f);
+        g.setGradientFill ({ col.brighter (0.08f), 0, r.getY(), col.darker (0.15f), 0, r.getBottom(), false });
+        g.fillRoundedRectangle (r, 7);
+        g.setColour (juce::Colours::white.withAlpha (0.08f)); g.drawRoundedRectangle (r, 7, 1);
+    }
+};
+
+class Editor : public juce::AudioProcessorEditor, public juce::FileDragAndDropTarget,
+               private juce::Timer, private juce::ScrollBar::Listener
 {
 public:
     Editor (Processor& pr) : AudioProcessorEditor (pr), p (pr)
     {
-        for (auto* b : { &loadB, &playB, &undoB, &exportB, &captureB }) addAndMakeVisible (b);
+        setLookAndFeel (&look);
+        for (auto* b : tools()) { addAndMakeVisible (b); b->setColour (juce::TextButton::buttonOnColourId, accent); }
         for (int f = 0; f < 7; ++f)
         {
             auto& b = fxB[f]; b.setButtonText (fxNames[f]); addAndMakeVisible (b);
-            b.setColour (juce::TextButton::buttonOnColourId, fxColour (f).darker());
+            b.setColour (juce::TextButton::buttonOnColourId, fxColour (f));
             b.onClick = [this, f] { select (f); };
         }
-        for (int k = 0; k < 8; ++k)
+        for (int k = 0; k < 9; ++k) // 8 effect knobs + output
         {
             knobs[k].setSliderStyle (juce::Slider::RotaryVerticalDrag);
-            knobs[k].setTextBoxStyle (juce::Slider::TextBoxBelow, false, 60, 18);
-            labels[k].setText (knobNames[k], juce::dontSendNotification);
+            knobs[k].setTextBoxStyle (juce::Slider::TextBoxBelow, false, 64, 18);
+            labels[k].setText (k < 8 ? knobNames[k].toUpperCase() : String ("OUTPUT dB"), juce::dontSendNotification);
             labels[k].setJustificationType (juce::Justification::centred);
-            addChildComponent (knobs[k]); addChildComponent (labels[k]);
+            addAndMakeVisible (knobs[k]); addAndMakeVisible (labels[k]);
         }
-        loadB.onClick = [this] { choose ("Load vocal", juce::FileBrowserComponent::openMode, [this] (juce::File f) { p.load (f); }); };
-        exportB.onClick = [this] { choose ("Export WAV", juce::FileBrowserComponent::saveMode, [this] (juce::File f) {
+        output = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (p.state, "gain", knobs[8]);
+        addAndMakeVisible (bar); bar.addListener (this);
+        loadB.onClick = [this] { choose (juce::FileBrowserComponent::openMode, [this] (juce::File f) { open (f); }); };
+        exportB.onClick = [this] { choose (juce::FileBrowserComponent::saveMode, [this] (juce::File f) {
             p.info = p.exportWav (f.withFileExtension ("wav")) ? "Exported" : "Export failed"; }); };
-        playB.onClick = [this] { bool was = p.playing; p.pos = 0; p.playing = ! was; };
-        undoB.onClick = [this] { if (! p.regions.empty()) { p.regions.pop_back(); p.dirty = true; } };
-        captureB.onClick = [this] { if (p.capturing) p.finishCapture(); else p.startCapture(); };
-        setSize (860, 390); select (0); startTimerHz (20);
+        playB.onClick = [this] { p.playing = ! p.playing; }; // keeps position
+        paintB.onClick = [this] { selectMode = false; };
+        selectB.onClick = [this] { selectMode = true; };
+        sliceB.onClick = [this] { slice(); };
+        deleteB.onClick = [this] { if (selB > selA) { p.push(); p.muted.push_back ({ selA, selB }); p.dirty = true; } };
+        undoB.onClick = [this] { p.undo(); };
+        outB.onClick = [this] { setZoom (zoom / 2); };
+        inB.onClick = [this] { setZoom (zoom * 2); };
+        setResizable (true, true); setResizeLimits (900, 520, 1800, 1100);
+        setSize (980, 600); select (0); startTimerHz (30);
+    }
+    ~Editor() override { setLookAndFeel (nullptr); }
+
+    bool isInterestedInFileDrag (const juce::StringArray& f) override { return juce::File (f[0]).hasFileExtension ("wav;aif;aiff;flac"); }
+    void filesDropped (const juce::StringArray& f, int, int) override { open (juce::File (f[0])); }
+
+    void paint (juce::Graphics& g) override
+    {
+        g.setGradientFill ({ juce::Colour (0xff222838), 0, 0, juce::Colour (0xff0d0f15), 0, (float) getHeight(), false });
+        g.fillAll();
+        g.setColour (accent); g.setFont (juce::FontOptions (24.0f, juce::Font::bold));
+        g.drawText ("QVoxFX", 16, 8, 140, 30, juce::Justification::left);
+        g.setColour (ink.withAlpha (0.6f)); g.setFont (juce::FontOptions (13.0f));
+        g.drawText (p.info, 150, 10, getWidth() - 166, 28, juce::Justification::right);
+        g.setColour (panel);
+        g.fillRoundedRectangle (wave.toFloat(), 10);
+        g.fillRoundedRectangle (10, getHeight() - 140.0f, getWidth() - 20.0f, 132, 10);
+        int n = p.vocal.getNumSamples();
+        if (n == 0) { g.setColour (ink.withAlpha (0.5f)); g.drawText ("Drag a vocal file here", wave, juce::Justification::centred); return; }
+        juce::Graphics::ScopedSaveState save (g); g.reduceClipRegion (wave);
+        for (auto r : p.regions) { g.setColour (fxColour (r.fx).withAlpha (0.3f)); g.fillRect (span (r.start, r.end)); }
+        if (selB > selA) { g.setColour (juce::Colours::white.withAlpha (0.2f)); g.fillRect (span (selA, selB)); }
+        if (dragging) { g.setColour ((selectMode ? juce::Colours::white : fxColour (current)).withAlpha (0.4f)); g.fillRect (span (juce::jmin (from, to), juce::jmax (from, to))); }
+        double perPx = visible() / wave.getWidth();
+        g.setColour (accent);
+        for (int x = 0; x < wave.getWidth(); ++x)
+        {
+            int a = juce::jlimit (0, n - 1, (int) (viewStart + x * perPx)), len = juce::jlimit (1, n - a, (int) perPx);
+            bool gone = false;
+            for (auto& m : p.muted) gone = gone || (a >= m.first && a < m.second);
+            float h = gone ? 0 : juce::jmin (1.0f, p.vocal.getMagnitude (a, len)) * wave.getHeight() * 0.46f;
+            g.drawVerticalLine (wave.getX() + x, wave.getCentreY() - h, wave.getCentreY() + h + 1);
+        }
+        g.setColour (juce::Colours::orange);
+        for (int c : p.cuts) g.fillRect (span (c, c).withWidth (2));
+        g.setColour (juce::Colours::white); g.fillRect (span (p.pos, p.pos).withWidth (2));
     }
 
+    void resized() override
+    {
+        int w = getWidth(), h = getHeight(), bw = (w - 20) / 10, i = 0;
+        for (auto* b : tools()) b->setBounds (10 + bw * i++, 44, bw - 4, 30);
+        wave = { 10, 82, w - 20, h - 82 - 194 };
+        bar.setBounds (10, wave.getBottom() + 3, w - 20, 10);
+        for (int f = 0; f < 7; ++f) fxB[f].setBounds (10 + f * (w - 20) / 7, h - 176, (w - 20) / 7 - 4, 30);
+        int x = 16, kw = (w - 32) / 9;
+        for (int k = 0; k < 9; ++k)
+            if (k == 8 || ((masks[current] >> k) & 1))
+            {
+                int at = k == 8 ? w - 16 - kw : x;
+                labels[k].setBounds (at, h - 138, kw, 18); knobs[k].setBounds (at, h - 120, kw, 108); x += kw;
+            }
+    }
+
+    void mouseDown (const juce::MouseEvent& e) override
+    {
+        if (! wave.contains (e.getPosition()) || p.vocal.getNumSamples() == 0) return;
+        from = to = sampleAt (e.x);
+        if (e.mods.isPopupMenu())
+        {
+            p.push(); auto& r = p.regions;
+            r.erase (std::remove_if (r.begin(), r.end(), [this] (Region g) { return from >= g.start && from < g.end; }), r.end());
+            p.dirty = true;
+        }
+        else dragging = true;
+    }
+    void mouseDrag (const juce::MouseEvent& e) override { if (dragging) to = sampleAt (e.x); }
+    void mouseUp (const juce::MouseEvent& e) override
+    {
+        if (! dragging) return;
+        dragging = false;
+        int a = juce::jmin (from, to), b = juce::jmax (from, to);
+        if (std::abs (e.getDistanceFromDragStartX()) < 4) // click: move playhead
+        {
+            p.pos = from; selA = selB = 0;
+            if (selectMode && ! p.cuts.empty()) // and pick the slice clicked on
+            {
+                selB = p.vocal.getNumSamples();
+                for (int c : p.cuts) { if (c <= from) selA = juce::jmax (selA, c); else selB = juce::jmin (selB, c); }
+            }
+        }
+        else if (selectMode) { selA = a; selB = b; }
+        else { p.push(); p.regions.push_back ({ a, b, current }); p.dirty = true; }
+    }
+    void mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& d) override
+    {
+        if (e.mods.isShiftDown()) viewStart -= (d.deltaY + d.deltaX) * visible() * 0.3;
+        else setZoom (zoom * (d.deltaY > 0 ? 1.25 : 0.8));
+    }
+
+private:
+    std::array<juce::TextButton*, 10> tools() { return { &loadB, &playB, &paintB, &selectB, &sliceB, &deleteB, &undoB, &outB, &inB, &exportB }; }
+    void open (const juce::File& f) { p.load (f); zoom = 1; viewStart = 0; selA = selB = 0; }
+    void slice()
+    {
+        if (p.vocal.getNumSamples() == 0) return;
+        p.push();
+        if (selB > selA) { p.cuts.push_back (selA); p.cuts.push_back (selB); }
+        else p.cuts.push_back (p.pos);
+    }
     void select (int f)
     {
         current = f;
@@ -423,92 +537,56 @@ public:
         }
         resized();
     }
-
-    void paint (juce::Graphics& g) override
+    double visible() const { return juce::jmax (1.0, p.vocal.getNumSamples() / zoom); }
+    void setZoom (double z)
     {
-        g.fillAll (juce::Colour (0xff17181d));
-        g.setColour (juce::Colour (0xff23252d)); g.fillRect (wave);
-        int n = p.vocal.getNumSamples();
-        if (n > 0)
-        {
-            for (auto r : p.regions) { g.setColour (fxColour (r.fx).withAlpha (0.35f)); g.fillRect (span (r.start, r.end)); }
-            if (dragging) { g.setColour (fxColour (current).withAlpha (0.5f)); g.fillRect (span (juce::jmin (from, to), juce::jmax (from, to))); }
-            g.setColour (juce::Colours::white);
-            for (int x = 0; x < wave.getWidth(); ++x)
-            {
-                int a = (int) ((juce::int64) x * n / wave.getWidth()), len = juce::jmax (1, n / wave.getWidth());
-                float m = p.vocal.getMagnitude (0, a, juce::jmin (len, n - a)) * wave.getHeight() * 0.5f;
-                g.drawVerticalLine (wave.getX() + x, wave.getCentreY() - m, wave.getCentreY() + m + 1);
-            }
-            if (p.playing || p.timelineStart >= 0) g.fillRect (span (p.pos, p.pos).withWidth (2));
-        }
-        g.setColour (juce::Colours::lightgrey);
-        g.drawText (p.info + "   |   drag to paint " + fxNames[current] + ", right-click removes", 10, 200, 840, 20, juce::Justification::left);
+        double centre = viewStart + visible() / 2;
+        zoom = juce::jlimit (1.0, 200.0, z);
+        viewStart = centre - visible() / 2;
     }
-
-    void resized() override
-    {
-        auto top = juce::Rectangle<int> (10, 8, 840, 28);
-        for (auto* b : { &captureB, &loadB, &playB, &undoB, &exportB }) b->setBounds (top.removeFromLeft (100).reduced (3, 0));
-        wave = { 10, 44, 840, 150 };
-        for (int f = 0; f < 7; ++f) fxB[f].setBounds (10 + f * 120, 226, 116, 30);
-        int x = 10;
-        for (int k = 0; k < 8; ++k)
-            if ((masks[current] >> k) & 1)
-            {
-                labels[k].setBounds (x, 266, 105, 18); knobs[k].setBounds (x, 284, 105, 95); x += 105;
-            }
-    }
-
-    void mouseDown (const juce::MouseEvent& e) override
-    {
-        if (! wave.contains (e.getPosition()) || p.vocal.getNumSamples() == 0) return;
-        from = to = sampleAt (e.x);
-        if (e.mods.isPopupMenu())
-        {
-            auto& r = p.regions;
-            r.erase (std::remove_if (r.begin(), r.end(), [this] (Region g) { return from >= g.start && from < g.end; }), r.end());
-            p.dirty = true;
-        }
-        else dragging = true;
-    }
-    void mouseDrag (const juce::MouseEvent& e) override { if (dragging) to = sampleAt (e.x); }
-    void mouseUp (const juce::MouseEvent&) override
-    {
-        if (dragging && std::abs (to - from) > 64) { p.regions.push_back ({ juce::jmin (from, to), juce::jmax (from, to), current }); p.dirty = true; }
-        dragging = false;
-    }
-
-private:
+    void scrollBarMoved (juce::ScrollBar*, double start) override { viewStart = start; }
     void timerCallback() override
     {
-        if (p.captureDone) p.finishCapture();
-        captureB.setButtonText (p.capturing ? "Stop capture" : "Capture track");
         if (p.dirty && ! juce::ModifierKeys::currentModifiers.isAnyMouseButtonDown()) p.render();
+        int n = p.vocal.getNumSamples(), at = p.pos;
+        if (p.playing && (at < viewStart || at > viewStart + visible())) viewStart = at;
+        viewStart = juce::jlimit (0.0, juce::jmax (0.0, n - visible()), viewStart);
+        bar.setRangeLimits (0.0, juce::jmax (1.0, (double) n), juce::dontSendNotification);
+        bar.setCurrentRange (viewStart, visible(), juce::dontSendNotification);
+        playB.setButtonText (p.playing ? "Stop" : "Play");
+        paintB.setToggleState (! selectMode, juce::dontSendNotification);
+        selectB.setToggleState (selectMode, juce::dontSendNotification);
         repaint();
     }
-    int sampleAt (int x) { return (int) (juce::jlimit (0.0, 1.0, (x - wave.getX()) / (double) wave.getWidth()) * p.vocal.getNumSamples()); }
-    juce::Rectangle<int> span (int a, int b)
+    int sampleAt (int x) const
     {
-        double s = wave.getWidth() / (double) p.vocal.getNumSamples();
-        int x1 = wave.getX() + (int) (juce::jmin (a, p.vocal.getNumSamples()) * s);
-        return { x1, wave.getY(), (int) ((b - a) * s), wave.getHeight() };
+        double s = viewStart + (x - wave.getX()) * visible() / wave.getWidth();
+        return (int) juce::jlimit (0.0, (double) p.vocal.getNumSamples(), s);
     }
-    template <typename Fn> void choose (const String& title, int mode, Fn fn)
+    juce::Rectangle<int> span (int a, int b) const
     {
-        chooser = std::make_unique<juce::FileChooser> (title, juce::File(), "*.wav;*.aif;*.aiff;*.flac");
+        double s = wave.getWidth() / visible();
+        return { wave.getX() + (int) ((a - viewStart) * s), wave.getY(), (int) ((b - a) * s), wave.getHeight() };
+    }
+    template <typename Fn> void choose (int mode, Fn fn)
+    {
+        chooser = std::make_unique<juce::FileChooser> ("QVoxFX", juce::File(), "*.wav;*.aif;*.aiff;*.flac");
         chooser->launchAsync (mode | juce::FileBrowserComponent::canSelectFiles,
                               [fn] (const juce::FileChooser& c) { if (c.getResult() != juce::File()) fn (c.getResult()); });
     }
 
+    Look look;
     Processor& p;
-    juce::TextButton loadB { "Load vocal" }, playB { "Play / Stop" }, undoB { "Undo paint" }, exportB { "Export" }, captureB { "Capture track" }, fxB[7];
-    juce::Slider knobs[8]; juce::Label labels[8];
-    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> attach[8];
+    juce::TextButton loadB { "Load" }, playB { "Play" }, paintB { "Paint FX" }, selectB { "Select" }, sliceB { "Slice" },
+                     deleteB { "Delete" }, undoB { "Undo" }, outB { "Zoom -" }, inB { "Zoom +" }, exportB { "Export" }, fxB[7];
+    juce::Slider knobs[9]; juce::Label labels[9];
+    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> attach[8], output;
+    juce::ScrollBar bar { false };
     std::unique_ptr<juce::FileChooser> chooser;
     juce::Rectangle<int> wave;
-    int current = 0, from = 0, to = 0;
-    bool dragging = false;
+    int current = 0, from = 0, to = 0, selA = 0, selB = 0;
+    double zoom = 1, viewStart = 0;
+    bool dragging = false, selectMode = false;
 };
 
 juce::AudioProcessorEditor* Processor::createEditor() { return new Editor (*this); }
